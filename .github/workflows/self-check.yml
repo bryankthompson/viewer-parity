@@ -1,0 +1,61 @@
+name: Self-check
+
+# Two jobs, and the second is the point: this action is run against real third-party figures, so if
+# the tool stops working — or one of those figures stops being true — this repository goes red
+# rather than the claim quietly rotting. examples/claims.json is the README's config in SHAPE; the
+# README's literal example uses a fictional org, deliberately, so nobody copies something that only
+# appears to work.
+#
+# Scheduled as well as on change, because a published figure drifts with no commit to trigger on.
+#
+# ⚠ GITHUB DISABLES A `schedule:` TRIGGER AFTER 60 DAYS WITH NO REPOSITORY ACTIVITY, and it does so
+# without failing anything. For a tool whose whole argument is that a guard must be able to fail,
+# the guard silently switching itself off is the worst available failure mode — so if this
+# repository goes quiet, check that the scheduled run is still firing before trusting a green badge.
+# There is no setting that prevents this; the workflow can only be re-enabled.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Unit tests
+        # No install step: this has no dependencies. The suite serves the GitHub API and every link
+        # destination locally, so it needs no network and no token.
+        run: node test/run.mjs
+
+      - name: Mutation tests
+        # The suite reports a count of passing checks, which says nothing about whether any of them
+        # can fail — and one of them could not. This breaks each guard in turn and requires the
+        # suite to notice. A survivor fails the job.
+        run: node test/mutate.mjs
+
+  example:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check a real config against live third-party data
+        uses: ./
+        with:
+          claims: examples/claims.json
+          token: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,45 @@
+name: 'Viewer Parity'
+description: "Check every published figure and link from the reader's seat — signed out, with no account."
+author: 'Bryan Thompson'
+
+branding:
+  icon: 'eye'
+  color: 'blue'
+
+inputs:
+  claims:
+    description: 'Path to the claims file.'
+    required: false
+    default: '.github/published-claims.json'
+  token:
+    description: >-
+      Optional. Used for API rate limits and for resolving repository visibility ONLY. It is never
+      sent when fetching a published link or an http-json endpoint, because a token makes a private
+      or gated destination answer 200 and hides a link that is broken for every real reader. Do not
+      supply a personal access token in a workflow triggered by pull_request.
+    required: false
+    default: ''
+  base-ref:
+    description: >-
+      Branch to compare floors against, so a lowered floor fails. Defaults to the pull request base.
+      Requires a checkout with history (actions/checkout fetch-depth 0).
+    required: false
+    default: ''
+  fail-on-unverified:
+    description: >-
+      Fail when not a single claim could be resolved. A throttled run that exits 0 has verified
+      nothing, and a daily schedule would stay green while the claims rot.
+    required: false
+    default: 'true'
+
+outputs:
+  passed:
+    description: 'Number of checks that passed.'
+  warned:
+    description: 'Number of checks that could not be run, or that ask you to raise a floor.'
+  failed:
+    description: 'Number of checks that failed. Non-zero fails the step.'
+
+runs:
+  using: 'node24'
+  main: 'main.mjs'
