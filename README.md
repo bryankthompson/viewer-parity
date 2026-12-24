@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # needed to compare floors against the base branch
-      - uses: bryan-anthropic/viewer-parity@v1
+      - uses: bryankthompson/viewer-parity@v1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}   # rate limits only; never sent to a published link
 ```
@@ -127,7 +127,7 @@ These are the names the tool prints in the second column of its output.
 | **href-query** | the link beside the figure does not express the query the figure came from — including a link scoped to a *different* repository, a repeated `q=`, or a `type=` naming another index |
 | **link** | the link does not resolve **signed out** |
 | **value** | the live figure fell below the floor, or (`mode: tracks`) drifted beyond tolerance, or the resolver returned something that is not a number |
-| **floors-only-rise** | a pull request lowers a floor — or deletes the claim, renames its id, or demotes it to `tracks` |
+| **floors-only-rise** | a pull request lowers a floor — or deletes the claim, or demotes it to `tracks` |
 | **schema** | a claim is malformed, or **`display` promises a larger figure than `floor` asserts** |
 | **config** | two claims share an id, or share a query or display with different floors |
 | **coverage** | nothing could be resolved at all, so the run verified nothing |
@@ -212,8 +212,16 @@ That downgrades it to a warning that records the reason. Comparison needs `fetch
 
 **Deleting the claim is not a way out.** A claim that was published at the base ref and is absent
 now is a floor lowered to zero, and it fails — because the number a reader was shown does not stop
-existing when the assertion does. Renaming its id and demoting it to `mode: tracks` fail for the
-same reason. If a figure is genuinely withdrawn, keep the entry and say why in `allowLowering`.
+existing when the assertion does. Demoting it to `mode: tracks` fails for the same reason. Renaming
+its id does not hide a lowered floor, because claims are also paired by what they measure. If a
+figure is genuinely withdrawn, keep the entry and say why in `allowLowering`.
+
+Known gaps, none of which fails the run:
+
+- Changing what a claim measures, under the same id and floor, passes.
+- If the claims file cannot be read at the base branch, for example after it is moved, the
+  comparison is skipped with a warning.
+- An `allowLowering` reason left in the file also excuses later drops.
 
 For a figure that is not monotonic at all, use `mode: tracks` with `value` and an optional
 `tolerance`; it fails on drift in either direction.
