@@ -127,7 +127,7 @@ These are the names the tool prints in the second column of its output.
 | **href-query** | the link beside the figure does not express the query the figure came from — including a link scoped to a *different* repository, a repeated `q=`, or a `type=` naming another index |
 | **link** | the link does not resolve **signed out** |
 | **value** | the live figure fell below the floor, or (`mode: tracks`) drifted beyond tolerance, or the resolver returned something that is not a number |
-| **floors-only-rise** | a pull request lowers a floor — or deletes the claim, or demotes it to `tracks` |
+| **floors-only-rise** | a pull request lowers a floor or changes what it measures without a new reason, deletes a claim not yet withdrawn, or demotes it to `tracks` — or the base ref cannot be resolved |
 | **schema** | a claim is malformed, or **`display` promises a larger figure than `floor` asserts** |
 | **config** | two claims share an id, or share a query or display with different floors |
 | **coverage** | nothing could be resolved at all, so the run verified nothing |
@@ -193,8 +193,11 @@ A floor is a promise a person published. A machine has no standing to edit it, i
 which is the one thing a coverage ratchet cannot say, because a ratchet raises its own threshold and
 so makes the assertion silently track the data.
 
-Lowering a floor in a pull request fails. When a figure genuinely fell — an upstream repository went
-private, a package was deprecated — say so:
+Lowering a floor in a pull request fails. So does changing what a claim measures — its `resolver`,
+`query`, or `url` and `pointer` — because the same number then promises something else. Adding
+`is:public` is not a change, nor is reordering a query with no quotes, parentheses, `NOT`, `OR` or
+`AND`. When a figure genuinely fell — an upstream repository went private, a package was deprecated —
+say so:
 
 ```json
 {
@@ -208,20 +211,23 @@ private, a package was deprecated — say so:
 }
 ```
 
-That downgrades it to a warning that records the reason. Comparison needs `fetch-depth: 0`.
+That downgrades it to a warning that records the reason. The reason has to be new: text already in
+`allowLowering` at the base ref excuses nothing, so each change states its own.
+
+On pull requests the checkout needs `fetch-depth: 0`. If the base ref cannot be resolved the run
+fails, because floors cannot be compared.
 
 **Deleting the claim is not a way out.** A claim that was published at the base ref and is absent
 now is a floor lowered to zero, and it fails — because the number a reader was shown does not stop
 existing when the assertion does. Demoting it to `mode: tracks` fails for the same reason. Renaming
-its id does not hide a lowered floor, because claims are also paired by what they measure. If a
-figure is genuinely withdrawn, keep the entry and say why in `allowLowering`.
+its id does not hide a lowered floor, because claims are also paired by what they measure, and
+moving the claims file does not either, because the removed file is what gets compared.
 
-Known gaps, none of which fails the run:
+To withdraw a figure, set its floor to `0` with a reason in `allowLowering` (and a `display` that
+claims no number), merge that, then delete the entry in a later change.
 
-- Changing what a claim measures, under the same id and floor, passes.
-- If the claims file cannot be read at the base branch, for example after it is moved, the
-  comparison is skipped with a warning.
-- An `allowLowering` reason left in the file also excuses later drops.
+Known gap: only the file named by `claims` is compared, so pointing `claims` at a different file
+while the old one stays is not detected.
 
 For a figure that is not monotonic at all, use `mode: tracks` with `value` and an optional
 `tolerance`; it fails on drift in either direction.

@@ -11,6 +11,7 @@
 
 import { readFileSync, existsSync, appendFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { basename, dirname } from 'node:path';
 
 // Overridable so the test suite can drive every branch — including the private-repository and
 // rate-limit paths — against a local server, offline and deterministically. A guard whose failure
@@ -729,30 +730,101 @@ async function checkLink(claim, line) {
 // to do quietly.
 // ---------------------------------------------------------------------------------------------
 
-function claimsAtRef(ref, path) {
+const git = (cwd, ...args) =>
+  execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 64 * 1024 * 1024,
+  });
+
+/** The content of a repo-root-relative path at a ref, or null when it is not there. */
+function fileAtRef(cwd, ref, path) {
   try {
-    const raw = execFileSync('git', ['show', `${ref}:${path}`], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
+    return git(cwd, 'show', `${ref}:${path}`);
+  } catch {
+    return null;
+  }
+}
+
+function parseJson(raw) {
+  try {
     return JSON.parse(raw);
   } catch {
     return null;
   }
 }
 
-function checkFloorsNotLowered(current, path, lineOf) {
-  if (!BASE_REF) return;
-  const refs = [`origin/${BASE_REF}`, BASE_REF];
-  let before = null;
-  for (const r of refs) {
-    before = claimsAtRef(r, path);
-    if (before) break;
+/** The claims of every claims file this change removes — where a moved claims file came from. */
+function removedClaimsAtRef(cwd, ref) {
+  return git(cwd, 'diff', '--no-renames', '--no-relative', '--name-only', '--diff-filter=D', '-z', ref)
+    .split('\0')
+    .filter(Boolean)
+    .flatMap((path) => {
+      const claims = parseJson(fileAtRef(cwd, ref, path))?.claims;
+      return Array.isArray(claims) ? claims.filter((c) => c && typeof c === 'object') : [];
+    });
+}
+
+/** What was published at the base ref, or null once the reason it cannot be compared is recorded. */
+function claimsAtBase(path) {
+  // Git resolves a symlinked folder itself. The file name stays as given, so that replacing the
+  // claims file with a symlink still compares against what was published under that name.
+  const cwd = dirname(path);
+  const ref = [`origin/${BASE_REF}`, BASE_REF].find((r) => {
+    try {
+      git(cwd, 'rev-parse', '--verify', '--quiet', `${r}^{commit}`);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  if (!ref) {
+    record(
+      'fail',
+      'ratchet',
+      'floors-only-rise',
+      `floors cannot be compared: neither origin/${BASE_REF} nor ${BASE_REF} resolves to a commit. ` +
+        'Set fetch-depth: 0 on actions/checkout.'
+    );
+    return null;
   }
+
+  // `git show ref:path` takes a path from the repository root, whatever `claims` was given as.
+  const rel = git(cwd, 'rev-parse', '--show-prefix').replace(/\n$/, '') + basename(path);
+  const raw = fileAtRef(cwd, ref, rel);
+  if (raw === null) {
+    const claims = removedClaimsAtRef(cwd, ref);
+    if (claims.length) return { claims };
+    record('warn', 'ratchet', 'floors-only-rise', `no ${path} at ${BASE_REF} — nothing to compare`);
+    return null;
+  }
+  const before = parseJson(raw);
   if (!before) {
     record('warn', 'ratchet', 'floors-only-rise', `could not read ${path} at ${BASE_REF} — comparison skipped`);
-    return;
   }
+  return before;
+}
+
+/**
+ * A query with the differences that cannot change its answer removed. `is:public` only narrows to
+ * what a reader already sees. Token order is ignored only for a query with no grouping, phrase or
+ * boolean operator, where order cannot carry meaning.
+ */
+function canonicalQuery(query) {
+  const raw = String(query).split(/\s+/).filter(Boolean);
+  const tokens = raw.filter((t, i) => t !== 'is:public' || raw[i - 1]?.toUpperCase() === 'NOT');
+  const ordered = /["()]/.test(query) || raw.some((t) => /^(NOT|OR|AND)$/i.test(t));
+  return (ordered ? tokens : tokens.sort()).join(' ');
+}
+
+/** The text of an allowLowering reason; '' when there is none. */
+const reasonOf = (c) => (typeof c.allowLowering === 'string' ? c.allowLowering.trim() : '');
+
+function checkFloorsNotLowered(current, path, lineOf) {
+  if (!BASE_REF) return;
+  const before = claimsAtBase(path);
+  if (!before) return;
   /**
    * FOUR QUIETER WAYS TO LOWER A FLOOR THAN LOWERING IT, ALL OF WHICH USED TO EXIT 0.
    *
@@ -764,15 +836,23 @@ function checkFloorsNotLowered(current, path, lineOf) {
    *                        classic delete-the-failing-test move and it is strictly easier than
    *                        editing the number
    *   flip mode to tracks — `continue`d before the floor was read
-   *   move the file      — a missing base file was a WARN, so pointing `claims` elsewhere in the
-   *                        same pull request skipped the ratchet entirely
+   *   move the file      — a missing base file was a WARN, so moving the claims file in the same
+   *                        pull request skipped the ratchet entirely
    *
-   * Deletion is now a lowering to zero, and identity falls back to what the claim MEASURES — its
-   * query, or its url+pointer — so renaming the id does not break the pairing. A base claim whose
-   * measurement no longer appears anywhere is reported by whichever of the two keys still matches.
+   * Deletion is a lowering to zero, and identity falls back to what the claim MEASURES — its
+   * query, or its url+pointer — so renaming the id does not break the pairing. A moved file is
+   * compared against the claims files the change removes. Pointing `claims` at a different file
+   * while the old one stays is still not detected.
+   *
+   * Changing what a claim measures keeps the floor and replaces the promise, so it needs a reason
+   * too. A reason excuses only the change that introduces it.
    */
   const measurementKey = (c) =>
-    c.query ? `q:${c.resolver}:${c.query}` : c.url ? `u:${c.url}${c.pointer ?? ''}` : null;
+    c.resolver === 'http-json'
+      ? `u:${JSON.stringify([c.url, c.pointer])}`
+      : c.query
+        ? `q:${c.resolver}:${canonicalQuery(c.query)}`
+        : null;
 
   const prev = new Map((before.claims ?? []).map((c) => [c.id, c]));
   const prevByMeasurement = new Map(
@@ -803,15 +883,34 @@ function checkFloorsNotLowered(current, path, lineOf) {
       continue;
     }
     if (p.mode === 'tracks' || c.mode === 'tracks') continue;
+
+    const reason = reasonOf(c);
+    const newReason = reason !== '' && reason !== reasonOf(p);
+    const stale = reason && !newReason
+      ? ' The allowLowering reason was already there at base, so this change needs its own.'
+      : '';
+
+    if (measurementKey(p) !== measurementKey(c)) {
+      record(
+        newReason ? 'warn' : 'fail',
+        c.id,
+        'floors-only-rise',
+        newReason
+          ? `measurement changed with allowLowering set: ${reason}`
+          : 'measurement changed (resolver, query, or url+pointer), so the floor now asserts ' +
+              `something else. Set allowLowering to a reason if that is intended.${stale}`,
+        lineOf(c.id)
+      );
+    }
+
     if (typeof p.floor !== 'number' || typeof c.floor !== 'number') continue;
     if (c.floor < p.floor) {
-      if (c.allowLowering) {
+      if (newReason) {
         record(
           'warn',
           c.id,
           'floors-only-rise',
-          `floor lowered ${p.floor} -> ${c.floor} with allowLowering set: ` +
-            `${c.allowLowering}`,
+          `floor lowered ${p.floor} -> ${c.floor} with allowLowering set: ${reason}`,
           lineOf(c.id)
         );
       } else {
@@ -821,7 +920,7 @@ function checkFloorsNotLowered(current, path, lineOf) {
           'floors-only-rise',
           `floor LOWERED ${p.floor} -> ${c.floor}. A failing claim is a fact about the world, not a ` +
             'problem with the test. Correct the claim, or set allowLowering to a reason if the ' +
-            'figure genuinely fell.',
+            `figure genuinely fell.${stale}`,
           lineOf(c.id)
         );
       }
@@ -832,18 +931,18 @@ function checkFloorsNotLowered(current, path, lineOf) {
    * A claim that was published and is now absent is a floor lowered to zero.
    *
    * This is the quietest route of the four and the most tempting one: the claim stops failing
-   * because nothing measures it any more. `allowLowering` is still the escape hatch — leave the
-   * entry in place carrying a reason rather than deleting it, so the record shows a figure that
-   * fell rather than a figure that vanished.
+   * because nothing measures it any more. Only a claim already withdrawn at base — a reason, and
+   * either a floor of 0 or mode "tracks" — may be deleted, so the withdrawal is merged and on record
+   * before the entry goes.
    */
   for (const p of before.claims ?? []) {
     if (matchedBaseIds.has(p.id)) continue;
-    if (p.allowLowering) {
+    if (reasonOf(p) && (p.floor === 0 || p.mode === 'tracks')) {
       record(
         'warn',
         p.id,
         'floors-only-rise',
-        `claim removed since ${BASE_REF}, with allowLowering set: ${p.allowLowering}`
+        `claim removed since ${BASE_REF}, with allowLowering set: ${reasonOf(p)}`
       );
       continue;
     }
@@ -853,8 +952,7 @@ function checkFloorsNotLowered(current, path, lineOf) {
       'floors-only-rise',
       `claim "${p.id}" was published at ${BASE_REF} and is gone from this file. Deleting a claim ` +
         'retires the assertion without retiring the number a reader was shown — it is a floor ' +
-        'lowered to zero. Keep the entry and set allowLowering with a reason if the claim is ' +
-        'genuinely withdrawn.'
+        'lowered to zero. To withdraw a claim, set floor 0 with a reason, merge that, then delete.'
     );
   }
 }

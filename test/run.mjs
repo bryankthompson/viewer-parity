@@ -17,7 +17,7 @@
 import { createServer } from 'node:http';
 import { execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { writeFileSync, mkdtempSync, rmSync, readFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, rmSync, readFileSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -91,6 +91,10 @@ const SEARCH = {
   },
   // A body with no total_count at all: the shape an unexpected proxy or a future API can return.
   'is:public author:shapeless': { shapeless: true },
+  // Rewritten forms of a base query, for the measurement-change cases.
+  'is:pr repo:acme/website is:public': { total_count: 88 },
+  'is:public author:someone NOT label:x': { total_count: 512 },
+  'is:public NOT label:x author:someone': { total_count: 512 },
 };
 
 const server = createServer(async (req, res) => {
@@ -788,6 +792,133 @@ const claim = (over = {}) => {
   check('T73 says the lower bound was withdrawn', demoted.out.includes('lower bound was withdrawn'), demoted.out);
 
   rmSync(repo, { recursive: true, force: true });
+}
+
+{
+  const made = [];
+  const rel = join('.github', 'claims.json');
+  const href = (q) => `${BASE}/link-ok?q=${encodeURIComponent(q)}`;
+  const asking = (query, over = {}) => claim({ query, href: href(query), ...over });
+  const other = asking('repo:acme/docs is:pr', { id: 'other', floor: 10 });
+  const write = (repo, path, claims) =>
+    writeFileSync(join(repo, path), JSON.stringify({ claims }, null, 2));
+
+  /** A repository on branch `pr`, whose `main` holds `claims` (or no claims file at all). */
+  const makeRepo = (claims) => {
+    const repo = mkdtempSync(join(tmpdir(), 'viewer-parity-git-'));
+    made.push(repo);
+    mkdirSync(join(repo, '.github'), { recursive: true });
+    const git = (...a) => execFileSync('git', a, { cwd: repo, stdio: 'ignore' });
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    writeFileSync(join(repo, 'README'), 'base\n');
+    if (claims) write(repo, rel, claims);
+    git('add', '-A');
+    git('commit', '-qm', 'base');
+    git('checkout', '-q', '-b', 'pr');
+    return { repo, git };
+  };
+  const runIn = (repo, { path = rel, ref = 'main', cwd = repo } = {}) =>
+    runRaw([MAIN, `--claims=${path}`, `--base-ref=${ref}`], { cwd });
+  const against = async (repo, claims) => {
+    write(repo, rel, claims);
+    return runIn(repo);
+  };
+
+  // A. The same id and floor over a different measurement is a different promise.
+  {
+    const scoped = asking('repo:acme/website is:pr', { id: 'scoped', floor: 50 });
+    const negated = asking('is:public author:someone NOT label:x', { id: 'negated' });
+    const { repo } = makeRepo([claim(), scoped]);
+    const big = 'is:public author:someone label:big';
+
+    const changed = await against(repo, [asking(big), scoped]);
+    check('T74 changing the query fails', changed.code === 1, `code=${changed.code}\n${changed.out}`);
+    check('T74 says the measurement changed', changed.out.includes('measurement changed'), changed.out);
+
+    const reasoned = await against(repo, [asking(big, { allowLowering: 'narrowed on purpose' }), scoped]);
+    check('T75 a new reason downgrades it to a warning', reasoned.code === 0, `code=${reasoned.code}\n${reasoned.out}`);
+    check('T75 records the reason', reasoned.out.includes('narrowed on purpose'), reasoned.out);
+
+    const rewritten = 'is:pr repo:acme/website is:public';
+    const same = await against(repo, [claim(), asking(rewritten, { id: 'scoped', floor: 50 })]);
+    check('T76 adding is:public and reordering a simple query pass',
+      same.code === 0 && !same.out.includes('floors-only-rise'), `code=${same.code}\n${same.out}`);
+
+    const renamed = await against(repo, [claim(), asking(rewritten, { id: 'renamed', floor: 40 })]);
+    check('T77 a rename plus reorder still pairs', renamed.code === 1 && renamed.out.includes('floor LOWERED'),
+      `code=${renamed.code}\n${renamed.out}`);
+
+    const boolean = makeRepo([negated]);
+    const moved = await against(boolean.repo, [asking('is:public NOT label:x author:someone', { id: 'negated' })]);
+    check('T78 reordering a query containing NOT fails', moved.code === 1 && moved.out.includes('measurement changed'),
+      `code=${moved.code}\n${moved.out}`);
+  }
+
+  // B. A base that cannot be read must not read as "nothing changed".
+  {
+    const lowered = [claim({ floor: 100 })];
+    const { repo } = makeRepo([claim()]);
+    write(repo, rel, lowered);
+
+    const noRef = await runIn(repo, { ref: 'no-such-branch' });
+    check('T79 an unresolvable base ref fails', noRef.code === 1, `code=${noRef.code}\n${noRef.out}`);
+    check('T79 says to fetch the history', noRef.out.includes('fetch-depth: 0'), noRef.out);
+
+    const absolute = await runIn(repo, { path: join(repo, rel) });
+    check('T80 an absolute claims path is still compared', absolute.code === 1 && absolute.out.includes('floor LOWERED'),
+      `code=${absolute.code}\n${absolute.out}`);
+    const nested = await runIn(repo, { path: 'claims.json', cwd: join(repo, '.github') });
+    check('T81 a run from a subdirectory is still compared', nested.code === 1 && nested.out.includes('floor LOWERED'),
+      `code=${nested.code}\n${nested.out}`);
+
+    for (const [name, commit] of [['T82 a committed move', true], ['T83 a staged move', false]]) {
+      const r = makeRepo([claim()]);
+      r.git('mv', rel, 'moved.json');
+      write(r.repo, 'moved.json', lowered);
+      r.git('add', '-A');
+      if (commit) r.git('commit', '-qm', 'move');
+      const res = await runIn(r.repo, { path: 'moved.json' });
+      check(`${name} does not hide a lowered floor`, res.code === 1 && res.out.includes('floor LOWERED'),
+        `code=${res.code}\n${res.out}`);
+    }
+
+    const fresh = makeRepo(null);
+    const adopted = await against(fresh.repo, [claim()]);
+    check('T84 first adoption does not fail', adopted.code === 0, `code=${adopted.code}\n${adopted.out}`);
+    check('T84 says there is nothing to compare', adopted.out.includes('nothing to compare'), adopted.out);
+
+    const linked = makeRepo([claim()]);
+    write(linked.repo, 'new.json', lowered);
+    rmSync(join(linked.repo, rel));
+    symlinkSync(join('..', 'new.json'), join(linked.repo, rel));
+    linked.git('add', '-A');
+    const viaLink = await runIn(linked.repo);
+    check('T88 a symlink in place of the claims file is still compared',
+      viaLink.code === 1 && viaLink.out.includes('floor LOWERED'), `code=${viaLink.code}\n${viaLink.out}`);
+  }
+
+  // C and D. A reason excuses only the change that brings it, and deletion comes after withdrawal.
+  {
+    const old = { allowLowering: 'an earlier drop' };
+    const { repo } = makeRepo([claim(old), other]);
+
+    const reused = await against(repo, [claim({ floor: 100, ...old }), other]);
+    check('T85 a reason already at base does not excuse a new drop', reused.code === 1, `code=${reused.code}\n${reused.out}`);
+    check('T85 says the change needs its own', reused.out.includes('needs its own'), reused.out);
+
+    const deleted = await against(repo, [other]);
+    check('T86 an old reason does not excuse deletion', deleted.code === 1, `code=${deleted.code}\n${deleted.out}`);
+    check('T86 says how to withdraw', deleted.out.includes('set floor 0'), deleted.out);
+
+    const withdrawn = makeRepo([claim({ floor: 0, display: 'withdrawn', ...old }), other]);
+    const gone = await against(withdrawn.repo, [other]);
+    check('T87 a withdrawn floor-0 entry can be deleted', gone.code === 0, `code=${gone.code}\n${gone.out}`);
+    check('T87 records the removal', gone.out.includes('claim removed'), gone.out);
+  }
+
+  for (const repo of made) rmSync(repo, { recursive: true, force: true });
 }
 
 // --- the WARN doctrine has a closing rule -----------------------------------------------------
