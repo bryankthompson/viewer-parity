@@ -226,8 +226,13 @@ moving the claims file does not either, because the removed file is what gets co
 To withdraw a figure, set its floor to `0` with a reason in `allowLowering` (and a `display` that
 claims no number), merge that, then delete the entry in a later change.
 
-Known gap: only the file named by `claims` is compared, so pointing `claims` at a different file
-while the old one stays is not detected.
+A claims file that is new at the base ref is also compared with every claims file already there (any
+`.json` file with a `claims` entry this tool can read), so adding a second file cannot publish a
+lower floor for the same claim. Claims the new file leaves out are listed in a warning, not failed:
+a second file beside the first looks the same from here as a replacement for it.
+
+Known gap: pointing `claims` at a different file that already existed at the base ref is not
+detected. Only that file's own history is compared.
 
 For a figure that is not monotonic at all, use `mode: tracks` with `value` and an optional
 `tolerance`; it fails on drift in either direction.
