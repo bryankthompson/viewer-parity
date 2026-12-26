@@ -755,18 +755,45 @@ function parseJson(raw) {
   }
 }
 
-/** The claims of every claims file this change removes — where a moved claims file came from. */
-function removedClaimsAtRef(cwd, ref) {
+const claimsIn = (cwd, ref, path) => {
+  const claims = parseJson(fileAtRef(cwd, ref, path))?.claims;
+  return Array.isArray(claims) ? claims.filter((c) => c && typeof c === 'object') : [];
+};
+
+/** Every claims file this change removes — where a moved claims file came from. */
+function removedFiles(cwd, ref) {
   return git(cwd, 'diff', '--no-renames', '--no-relative', '--name-only', '--diff-filter=D', '-z', ref)
     .split('\0')
-    .filter(Boolean)
-    .flatMap((path) => {
-      const claims = parseJson(fileAtRef(cwd, ref, path))?.claims;
-      return Array.isArray(claims) ? claims.filter((c) => c && typeof c === 'object') : [];
-    });
+    .filter(Boolean);
 }
 
-/** What was published at the base ref, or null once the reason it cannot be compared is recorded. */
+/**
+ * Every claims file at the base ref: a `.json` file holding at least one entry with an id and a
+ * resolver this tool knows. A failed search throws; only "no matches" (exit 1) is an empty answer.
+ */
+function claimsFilesAtRef(cwd, ref) {
+  let out;
+  try {
+    out = git(cwd, 'grep', '-z', '-l', '--full-name', '-F', '-e', '"claims"', ref, '--', ':(top,glob)**/*.json');
+  } catch (err) {
+    if (err.status === 1) return [];
+    throw err;
+  }
+  return out
+    .split('\0')
+    .filter(Boolean)
+    .map((hit) => hit.slice(ref.length + 1))
+    .map((path) => ({
+      path,
+      claims: claimsIn(cwd, ref, path).filter((c) => typeof c.id === 'string' && RESOLVERS[c.resolver]),
+    }))
+    .filter((f) => f.claims.length);
+}
+
+/**
+ * What was published at the base ref, as a list of sets to compare with, or null once the reason it
+ * cannot be compared is recorded. A set with `kept` comes from a file that is still there.
+ */
 function claimsAtBase(path) {
   // Git resolves a symlinked folder itself. The file name stays as given, so that replacing the
   // claims file with a symlink still compares against what was published under that name.
@@ -794,16 +821,25 @@ function claimsAtBase(path) {
   const rel = git(cwd, 'rev-parse', '--show-prefix').replace(/\n$/, '') + basename(path);
   const raw = fileAtRef(cwd, ref, rel);
   if (raw === null) {
-    const claims = removedClaimsAtRef(cwd, ref);
-    if (claims.length) return { claims };
+    // A file that is new at base was either moved here or added beside the others. A moved file is
+    // answerable for everything in it; one that stays is compared claim by claim, because pointing
+    // `claims` at a new file must not be a way to publish a lower floor.
+    const removed = removedFiles(cwd, ref);
+    const moved = removed.flatMap((p) => claimsIn(cwd, ref, p));
+    const sets = moved.length ? [{ claims: moved }] : [];
+    for (const f of claimsFilesAtRef(cwd, ref)) {
+      if (!removed.includes(f.path)) sets.push({ claims: f.claims, kept: f.path });
+    }
+    if (sets.length) return sets;
     record('warn', 'ratchet', 'floors-only-rise', `no ${path} at ${BASE_REF} — nothing to compare`);
     return null;
   }
   const before = parseJson(raw);
   if (!before) {
     record('warn', 'ratchet', 'floors-only-rise', `could not read ${path} at ${BASE_REF} — comparison skipped`);
+    return null;
   }
-  return before;
+  return [before];
 }
 
 /**
@@ -823,8 +859,12 @@ const reasonOf = (c) => (typeof c.allowLowering === 'string' ? c.allowLowering.t
 
 function checkFloorsNotLowered(current, path, lineOf) {
   if (!BASE_REF) return;
-  const before = claimsAtBase(path);
-  if (!before) return;
+  for (const before of claimsAtBase(path) ?? []) compareFloors(current, before, path, lineOf);
+}
+
+function compareFloors(current, before, path, lineOf) {
+  const report = (level, id, message, line) =>
+    record(level, id, 'floors-only-rise', before.kept ? `${message} (compared with ${before.kept})` : message, line);
   /**
    * FOUR QUIETER WAYS TO LOWER A FLOOR THAN LOWERING IT, ALL OF WHICH USED TO EXIT 0.
    *
@@ -841,8 +881,8 @@ function checkFloorsNotLowered(current, path, lineOf) {
    *
    * Deletion is a lowering to zero, and identity falls back to what the claim MEASURES — its
    * query, or its url+pointer — so renaming the id does not break the pairing. A moved file is
-   * compared against the claims files the change removes. Pointing `claims` at a different file
-   * while the old one stays is still not detected.
+   * compared against the claims files the change removes, and a new file is also compared with the
+   * ones that stay. Pointing `claims` at a file that already existed at base is not detected.
    *
    * Changing what a claim measures keeps the floor and replaces the promise, so it needs a reason
    * too. A reason excuses only the change that introduces it.
@@ -872,10 +912,9 @@ function checkFloorsNotLowered(current, path, lineOf) {
     // A floor claim demoted to `tracks` stops asserting a lower bound at all. Silently skipping the
     // pair made that a free way out; it is a change to what is promised and it is reported.
     if (p.mode !== 'tracks' && c.mode === 'tracks') {
-      record(
+      report(
         'fail',
         c.id,
-        'floors-only-rise',
         `claim changed from a floor of ${p.floor} to mode "tracks" — the published lower bound was ` +
           'withdrawn. Set allowLowering with a reason if the figure genuinely stopped being monotonic.',
         lineOf(c.id)
@@ -891,10 +930,9 @@ function checkFloorsNotLowered(current, path, lineOf) {
       : '';
 
     if (measurementKey(p) !== measurementKey(c)) {
-      record(
+      report(
         newReason ? 'warn' : 'fail',
         c.id,
-        'floors-only-rise',
         newReason
           ? `measurement changed with allowLowering set: ${reason}`
           : 'measurement changed (resolver, query, or url+pointer), so the floor now asserts ' +
@@ -906,18 +944,16 @@ function checkFloorsNotLowered(current, path, lineOf) {
     if (typeof p.floor !== 'number' || typeof c.floor !== 'number') continue;
     if (c.floor < p.floor) {
       if (newReason) {
-        record(
+        report(
           'warn',
           c.id,
-          'floors-only-rise',
           `floor lowered ${p.floor} -> ${c.floor} with allowLowering set: ${reason}`,
           lineOf(c.id)
         );
       } else {
-        record(
+        report(
           'fail',
           c.id,
-          'floors-only-rise',
           `floor LOWERED ${p.floor} -> ${c.floor}. A failing claim is a fact about the world, not a ` +
             'problem with the test. Correct the claim, or set allowLowering to a reason if the ' +
             `figure genuinely fell.${stale}`,
@@ -935,21 +971,35 @@ function checkFloorsNotLowered(current, path, lineOf) {
    * either a floor of 0 or mode "tracks" — may be deleted, so the withdrawal is merged and on record
    * before the entry goes.
    */
-  for (const p of before.claims ?? []) {
-    if (matchedBaseIds.has(p.id)) continue;
-    if (reasonOf(p) && (p.floor === 0 || p.mode === 'tracks')) {
+  const absent = (before.claims ?? []).filter((p) => !matchedBaseIds.has(p.id));
+
+  // The file these came from is still there, so their absence here deletes nothing. It does mean they
+  // go unchecked if this file replaced that one, which cannot be told from here.
+  if (before.kept) {
+    if (absent.length) {
       record(
         'warn',
-        p.id,
+        'ratchet',
         'floors-only-rise',
+        `${absent.length} claim(s) in ${before.kept} are not in ${path} (${absent.map((p) => p.id).join(', ')}). ` +
+          'If the workflow now reads this file instead, nothing checks them.'
+      );
+    }
+    return;
+  }
+
+  for (const p of absent) {
+    if (reasonOf(p) && (p.floor === 0 || p.mode === 'tracks')) {
+      report(
+        'warn',
+        p.id,
         `claim removed since ${BASE_REF}, with allowLowering set: ${reasonOf(p)}`
       );
       continue;
     }
-    record(
+    report(
       'fail',
       p.id,
-      'floors-only-rise',
       `claim "${p.id}" was published at ${BASE_REF} and is gone from this file. Deleting a claim ` +
         'retires the assertion without retiring the number a reader was shown — it is a floor ' +
         'lowered to zero. To withdraw a claim, set floor 0 with a reason, merge that, then delete.'

@@ -918,6 +918,53 @@ const claim = (over = {}) => {
     check('T87 records the removal', gone.out.includes('claim removed'), gone.out);
   }
 
+  // E. A second file, added while the first stays, is compared with it.
+  {
+    const added = async (claims, base = [claim()]) => {
+      const r = makeRepo(base);
+      write(r.repo, 'second.json', claims);
+      return runIn(r.repo, { path: 'second.json' });
+    };
+
+    const lower = await added([claim({ floor: 100 })]);
+    check('T89 a new file beside the old cannot lower a floor', lower.code === 1 && lower.out.includes('floor LOWERED'),
+      `code=${lower.code}\n${lower.out}`);
+    check('T89 names the file it compared with', lower.out.includes(`compared with ${rel.replaceAll('\\', '/')}`), lower.out);
+
+    const demoted = await added([claim({ mode: 'tracks', value: 512, display: '512', floor: undefined })]);
+    check('T90 a new file cannot demote a floor', demoted.code === 1 && demoted.out.includes('lower bound was withdrawn'),
+      `code=${demoted.code}\n${demoted.out}`);
+
+    const reasoned = await added([claim({ floor: 100, allowLowering: 'the figure fell' })]);
+    check('T91 a new reason downgrades it', reasoned.code === 0, `code=${reasoned.code}\n${reasoned.out}`);
+
+    const unrelated = await added([other]);
+    check('T92 an unrelated second file passes', unrelated.code === 0, `code=${unrelated.code}\n${unrelated.out}`);
+    check('T92 lists what it does not carry', unrelated.out.includes('are not in second.json (merged)'), unrelated.out);
+
+    const r = makeRepo([other]);
+    r.git('checkout', '-q', 'main');
+    write(r.repo, 'first.json', [claim()]);
+    r.git('add', '-A');
+    r.git('commit', '-qm', 'two files');
+    r.git('checkout', '-q', '-B', 'pr');
+    write(r.repo, 'second.json', [claim({ floor: 100 })]);
+    const both = await runIn(r.repo, { path: 'second.json' });
+    check('T93 every claims file at base is compared', both.code === 1 && both.out.includes('compared with first.json'),
+      `code=${both.code}\n${both.out}`);
+  }
+
+  // F. A claim dropped while the file moves is still a deletion.
+  {
+    const r = makeRepo([claim(), other]);
+    r.git('mv', rel, 'moved.json');
+    write(r.repo, 'moved.json', [claim()]);
+    r.git('add', '-A');
+    const res = await runIn(r.repo, { path: 'moved.json' });
+    check('T94 a move does not hide a deleted claim', res.code === 1 && res.out.includes('is gone from this file'),
+      `code=${res.code}\n${res.out}`);
+  }
+
   for (const repo of made) rmSync(repo, { recursive: true, force: true });
 }
 
