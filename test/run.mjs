@@ -918,6 +918,27 @@ const claim = (over = {}) => {
     check('T87 records the removal', gone.out.includes('claim removed'), gone.out);
   }
 
+  // The demotion failure names a way to "tracks". A reason does not excuse the demotion itself, and
+  // every step of the route it names has to pass.
+  {
+    const tracks = claim({ mode: 'tracks', value: 512, display: '512', floor: undefined });
+    const reason = { allowLowering: 'the figure stopped being monotonic' };
+    const other = claim({ id: 'other', floor: 10, display: '10+', query: 'repo:acme/docs is:pr',
+      href: `${BASE}/acme/docs/pulls?q=${encodeURIComponent('is:pr')}` });
+    const zero = claim({ floor: 0, display: 'withdrawn', ...reason });
+
+    const excused = await against(makeRepo([claim(), other]).repo, [{ ...tracks, ...reason }, other]);
+    check('T95 a reason does not excuse demotion', excused.code === 1, `code=${excused.code}\n${excused.out}`);
+    check('T95 the failure says so', excused.out.includes('allowLowering does not excuse this'), excused.out);
+
+    const zeroed = await against(makeRepo([claim(), other]).repo, [zero, other]);
+    check('T96 the floor can be set to 0 with a reason', zeroed.code === 0, `code=${zeroed.code}\n${zeroed.out}`);
+    const removed = await against(makeRepo([zero, other]).repo, [other]);
+    check('T96 then the claim can be deleted', removed.code === 0, `code=${removed.code}\n${removed.out}`);
+    const back = await against(makeRepo([other]).repo, [tracks, other]);
+    check('T96 then added back as tracks', back.code === 0, `code=${back.code}\n${back.out}`);
+  }
+
   // E. A second file, added while the first stays, is compared with it.
   {
     const added = async (claims, base = [claim()]) => {

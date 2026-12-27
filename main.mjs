@@ -916,7 +916,9 @@ function compareFloors(current, before, path, lineOf) {
         'fail',
         c.id,
         `claim changed from a floor of ${p.floor} to mode "tracks" — the published lower bound was ` +
-          'withdrawn. Set allowLowering with a reason if the figure genuinely stopped being monotonic.',
+          'withdrawn, and allowLowering does not excuse this. To withdraw the floor, set it to 0 with ' +
+          'a new allowLowering reason (and a display with no number), merge that, delete the claim ' +
+          'in a later change, then add it back as "tracks" in another.',
         lineOf(c.id)
       );
       continue;
